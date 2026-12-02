@@ -1,12 +1,13 @@
 // 用 AI 把 release-notes.md 里的提交列表改写成正式的中英双语更新说明，原地覆盖。
-// 顺序：Mac Magpie agy-cli/gemini-3.8-flash（Mac 在线才用）→ VPS Magpie gpt-6-luna → VPS Magpie deepseek-flash（付费）。
+// 顺序：Mac Magpie agy-cli/gemini-4-hydrogen（maotiao 账号，high，Mac 在线才用）→ VPS Magpie gpt-6-luna（high）→ VPS Magpie claude-haiku-5-5（medium 兜底）→ VPS Magpie deepseek-flash（付费）。
 // 全部失败就退出 1，停止发版，不用拼凑文案。不要用 Google AI Studio 的 Gemini key。
 // 本文件与 Block 主仓 scripts/release/release-notes.mjs 的模型顺序保持一致；各插件仓库共用同一份。
 import { readFileSync, writeFileSync } from "node:fs";
 
 const PROVIDERS = [
-  { model: "agy-cli/gemini-3.8-flash", url: "http://100.118.27.43:3425/v1/chat/completions", gate: "MAC_MAGPIE_REACHABLE", gateReason: "Mac 不在线", timeoutMs: 120_000 },
-  { model: "gpt-6-luna", url: "http://100.115.90.80:3425/v1/chat/completions", gate: "MAGPIE_REACHABLE", gateReason: "CI 未连通 VPS Magpie", timeoutMs: 90_000 },
+  { model: "agy-cli/gemini-4-hydrogen", url: "http://100.118.27.43:3425/v1/chat/completions", gate: "MAC_MAGPIE_REACHABLE", gateReason: "Mac 不在线", timeoutMs: 120_000, reasoningEffort: "high" },
+  { model: "gpt-6-luna", url: "http://100.115.90.80:3425/v1/chat/completions", gate: "MAGPIE_REACHABLE", gateReason: "CI 未连通 VPS Magpie", timeoutMs: 90_000, reasoningEffort: "high" },
+  { model: "claude-haiku-5-5", url: "http://100.115.90.80:3425/v1/chat/completions", gate: "MAGPIE_REACHABLE", gateReason: "CI 未连通 VPS Magpie", timeoutMs: 90_000, reasoningEffort: "medium" },
   { model: "deepseek-flash", url: "http://100.115.90.80:3425/v1/chat/completions", gate: "MAGPIE_REACHABLE", gateReason: "CI 未连通 VPS Magpie", timeoutMs: 90_000 },
 ];
 const CJK = /[\u3000-\u303f\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff00-\uffef]/;
@@ -99,7 +100,7 @@ function validate(raw) {
   return `${render("English", enSec)}\n\n---\n\n${render("中文", zhSec)}\n`;
 }
 
-async function tryProvider({ model, url, timeoutMs }) {
+async function tryProvider({ model, url, timeoutMs, reasoningEffort }) {
   const asked = `These are the only commits in this release of the ${nameEn} plugin (${commits.length}):\n\n${commits.map((c) => `- ${c}`).join("\n")}`;
   let lastRaw = "";
   let lastError = "没有生成结果";
@@ -115,7 +116,7 @@ async function tryProvider({ model, url, timeoutMs }) {
         headers: { "content-type": "application/json" },
         redirect: "error",
         signal: AbortSignal.timeout(timeoutMs),
-        body: JSON.stringify({ model, temperature: 0.2, messages }),
+        body: JSON.stringify({ model, temperature: 0.2, ...(reasoningEffort ? { reasoning_effort: reasoningEffort } : {}), messages }),
       });
       const data = await res.json().catch(() => null);
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
