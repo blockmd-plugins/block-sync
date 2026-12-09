@@ -4,12 +4,36 @@
 // 本文件与 Block 主仓 scripts/release/release-notes.mjs 的模型顺序保持一致；各插件仓库共用同一份。
 import { readFileSync, writeFileSync } from "node:fs";
 
+function isTailnetIPv4(hostname) {
+  const m = /^100\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(hostname);
+  if (!m) return false;
+  const b = Number(m[1]), c = Number(m[2]), d = Number(m[3]);
+  return b >= 64 && b <= 127 && c <= 255 && d <= 255;
+}
+
+function resolveChatUrl(envName) {
+  const raw = String(process.env[envName] || "").trim();
+  if (!raw) return "";
+  let url;
+  try {
+    url = new URL(raw);
+  } catch {
+    return "";
+  }
+  const port = Number(url.port);
+  if (url.protocol !== "http:" || !isTailnetIPv4(url.hostname) || !Number.isInteger(port) || port < 1 || port > 65535) return "";
+  if (url.username || url.password || url.search || url.hash) return "";
+  const p = url.pathname.replace(/\/+$/, "");
+  if (p !== "" && p !== "/v1") return "";
+  return `${url.origin}/v1/chat/completions`;
+}
+
 const PROVIDERS = [
-  { model: "agy-cli/gemini-4-hydrogen", url: "http://100.118.27.43:3425/v1/chat/completions", gate: "MAC_MAGPIE_REACHABLE", gateReason: "Mac 不在线", timeoutMs: 120_000, reasoningEffort: "medium" },
-  { model: "gpt-6-luna", url: "http://100.115.90.80:3425/v1/chat/completions", gate: "MAGPIE_REACHABLE", gateReason: "CI 未连通 VPS Magpie", timeoutMs: 90_000, reasoningEffort: "high" },
-  { model: "claude-haiku-5-5", url: "http://100.115.90.80:3425/v1/chat/completions", gate: "MAGPIE_REACHABLE", gateReason: "CI 未连通 VPS Magpie", timeoutMs: 90_000, reasoningEffort: "medium" },
-  { model: "grok/grok-4.7-build-fast", url: "http://100.115.90.80:3425/v1/chat/completions", gate: "MAGPIE_REACHABLE", gateReason: "CI 未连通 VPS Magpie", timeoutMs: 90_000 },
-  { model: "cursor/grok-4.7@256k", url: "http://100.115.90.80:3425/v1/chat/completions", gate: "MAGPIE_REACHABLE", gateReason: "CI 未连通 VPS Magpie", timeoutMs: 90_000 },
+  { model: "agy-cli/gemini-4-hydrogen", urlEnv: "MAC_MAGPIE_BASE_URL", gate: "MAC_MAGPIE_REACHABLE", gateReason: "Mac 不在线", timeoutMs: 120_000, reasoningEffort: "medium" },
+  { model: "gpt-6-luna", urlEnv: "MAGPIE_BASE_URL", gate: "MAGPIE_REACHABLE", gateReason: "CI 未连通 VPS Magpie", timeoutMs: 90_000, reasoningEffort: "high" },
+  { model: "claude-haiku-5-5", urlEnv: "MAGPIE_BASE_URL", gate: "MAGPIE_REACHABLE", gateReason: "CI 未连通 VPS Magpie", timeoutMs: 90_000, reasoningEffort: "medium" },
+  { model: "grok/grok-4.7-build-fast", urlEnv: "MAGPIE_BASE_URL", gate: "MAGPIE_REACHABLE", gateReason: "CI 未连通 VPS Magpie", timeoutMs: 90_000 },
+  { model: "cursor/grok-4.7@256k", urlEnv: "MAGPIE_BASE_URL", gate: "MAGPIE_REACHABLE", gateReason: "CI 未连通 VPS Magpie", timeoutMs: 90_000 },
 ];
 const CJK = /[\u3000-\u303f\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff00-\uffef]/;
 const HAN = /[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/;
@@ -138,8 +162,13 @@ for (const provider of PROVIDERS) {
     failures.push(`${provider.model}：${provider.gateReason}`);
     continue;
   }
+  const url = resolveChatUrl(provider.urlEnv);
+  if (!url) {
+    failures.push(`${provider.model}：未配置合法的 ${provider.urlEnv}`);
+    continue;
+  }
   try {
-    const markdown = await tryProvider(provider);
+    const markdown = await tryProvider({ ...provider, url });
     writeFileSync(path, markdown);
     console.log(`更新说明由 AI 模型 ${provider.model} 生成（${commits.length} 条提交）。`);
     process.exit(0);

@@ -2300,7 +2300,7 @@ jobs:
           audience: ${{ secrets.TS_AUDIENCE }}
           tags: tag:ci-release-notes
           version: "1.104.4"
-          ping: "100.115.90.80"
+          ping: ${{ secrets.MAGPIE_HOST }}
           timeout: 1m
           retry: "2"
           args: --shields-up
@@ -2309,11 +2309,18 @@ jobs:
         if: steps.plan.outputs.should_release == 'yes'
         env:
           TAILNET: ${{ steps.tailscale.outcome }}
+          MAGPIE_BASE_URL: ${{ secrets.MAGPIE_BASE_URL }}
+          MAC_MAGPIE_BASE_URL: ${{ secrets.MAC_MAGPIE_BASE_URL }}
         run: |
-          reach() { timeout "$3" bash -c "echo >/dev/tcp/$1/$2" 2>/dev/null && echo yes || echo no; }
+          reach_url() {
+            local hp host port
+            hp=$(node -e 'const u = new URL(process.argv[1] || ""); console.log(u.hostname, u.port || (u.protocol === "https:" ? 443 : 80));' "$1" 2>/dev/null || true)
+            read -r host port <<< "$hp"
+            [ -n "$host" ] && [ -n "$port" ] && timeout "$2" bash -c 'echo >/dev/tcp/"$1"/"$2"' _ "$host" "$port" 2>/dev/null && echo yes || echo no
+          }
           if [ "$TAILNET" = "success" ]; then
-            export MAGPIE_REACHABLE=$(reach 100.115.90.80 3425 10)
-            export MAC_MAGPIE_REACHABLE=$(reach 100.118.27.43 3425 8)
+            export MAGPIE_REACHABLE=$(reach_url "$MAGPIE_BASE_URL" 10)
+            export MAC_MAGPIE_REACHABLE=$(reach_url "$MAC_MAGPIE_BASE_URL" 8)
           else
             export MAGPIE_REACHABLE=no MAC_MAGPIE_REACHABLE=no
           fi
