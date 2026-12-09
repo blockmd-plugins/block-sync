@@ -2288,7 +2288,7 @@ jobs:
           });
           NODE
 
-      # 更新说明只经 tailnet 用 Magpie：Mac 在线先用 Mac 的 agy-cli/gemini-4-hydrogen（maotiao，medium），再 VPS gpt-6-luna（high）、claude-haiku-5-5（medium），最后 deepseek-flash。
+      # 更新说明只经 tailnet 用 Magpie：Mac 在线先用 Mac 的 agy-cli/gemini-4-hydrogen（maotiao，medium），再 VPS gpt-6-luna（high）、claude-haiku-5-5（medium）、grok/grok-4.7-build-fast、cursor/grok-4.7@256k。
       # 与 Block 主仓 scripts/release/release-notes.mjs 的顺序保持一致；不要用 Google AI Studio key。
       - name: Join tailnet
         id: tailscale
