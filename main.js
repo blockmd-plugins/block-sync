@@ -86,6 +86,7 @@ import {
   getLastResult,
   getProtocolResult,
   buildSettingsPage,
+  syncIntervalChoice,
 } from './ui.js';
 
 const SYNC_INTERVAL_EVENT = 'scheduler.tick';
@@ -192,6 +193,7 @@ function createSyncController() {
   let supportsProgressBar = false;
   let supportsSegmentedStatus = false;
   let supportsFormAutosave = false;
+  let supportsMultilineInput = false;
   let supportsButtonLink = false;
   let supportsSystem = false;
   let supportsToastBanner = false;
@@ -480,6 +482,7 @@ function createSyncController() {
     supportsProgressBar,
     supportsSegmentedStatus,
     supportsFormAutosave,
+    supportsMultilineInput,
     supportsButtonLink,
     supportsSystem,
     lastStatus,
@@ -2393,6 +2396,7 @@ function createSyncController() {
     supportsProgressBar = caps.has('progress_bar');
     supportsSegmentedStatus = caps.has('segmented_status');
     supportsFormAutosave = caps.has('form_autosave');
+    supportsMultilineInput = caps.has('input_multiline');
     supportsButtonLink = caps.has('button_link');
     supportsSystem = caps.has('system_integration');
     supportsToastBanner = caps.has('toast_banner');
@@ -2486,6 +2490,7 @@ function createSyncController() {
       }
       nextConfig.auto_sync = cfg.auto_sync;
       nextConfig.sync_interval = cfg.sync_interval;
+      nextConfig.sync_interval_custom = cfg.sync_interval_custom;
       nextConfig.system_notifications = cfg.system_notifications;
 
       if (cfg.conflict_policy !== configStore.state.config.conflict_policy) {
@@ -2558,6 +2563,7 @@ function createSyncController() {
         'selected_notebooks',
         'auto_sync',
         'sync_interval',
+        'sync_interval_custom',
         'system_notifications',
         'conflict_policy',
         'protocol',
@@ -2572,6 +2578,12 @@ function createSyncController() {
         ) {
           accepted[key] = configStore.state.config[key];
         }
+      }
+      if (Object.hasOwn(accepted, 'sync_interval')) {
+        accepted.sync_interval = syncIntervalChoice(configStore.state.config);
+      }
+      if (Object.hasOwn(accepted, 'sync_interval_custom') && accepted.sync_interval === 'custom') {
+        accepted.sync_interval_custom = String(configStore.state.config.sync_interval);
       }
       if (
         !supportsFormAutosave &&
@@ -2601,6 +2613,13 @@ function createSyncController() {
         continue;
       }
       out[k] = v;
+    }
+    if (Object.hasOwn(out, 'sync_interval')) {
+      out.sync_interval = syncIntervalChoice(cfg);
+      if (out.sync_interval === 'custom') out.sync_interval_custom = String(cfg.sync_interval);
+    }
+    if (!supportsMultilineInput && typeof out.ignore_patterns === 'string') {
+      out.ignore_patterns = out.ignore_patterns.replace(/\n/g, '\\n');
     }
     if (supportsSystem) {
       out.git_token = '';
@@ -2699,6 +2718,7 @@ function createSyncController() {
           'conflict_policy',
           'auto_sync',
           'sync_interval',
+          'sync_interval_custom',
           'max_file_size_mb',
           'ignore_patterns',
           'system_notifications',
@@ -2748,6 +2768,7 @@ function createSyncController() {
             'conflict_policy',
             'auto_sync',
             'sync_interval',
+            'sync_interval_custom',
             'system_notifications',
           ];
           const optionsChanged = optionKeys.some(

@@ -40,6 +40,9 @@ import {
   connConfigSignature,
   credentialPlaceholder,
   notebookLabel,
+  VALID_SYNC_INTERVALS,
+  SYNC_INTERVAL_MIN,
+  SYNC_INTERVAL_MAX,
 } from './config.js';
 import { webdavBaseUrl } from './webdav.js';
 import { isRemoteGitUrl, gitBranch, resolveLocalGitDir } from './git_sync.js';
@@ -667,9 +670,8 @@ function conflictPolicyItem(cfg, locale) {
     label: tr(locale, '双端冲突处理', 'Conflict Resolution'),
     value: cfg.conflict_policy,
     options: [
-      { value: 'keep_both', label: tr(locale, '生成冲突副本', 'Keep Both Copies') },
-      { value: 'local_first', label: tr(locale, '优先本地', 'Prefer Local') },
-      { value: 'remote_first', label: tr(locale, '优先远端', 'Prefer Remote') },
+      { value: 'local_first', label: tr(locale, '本地优先', 'Local Wins') },
+      { value: 'remote_first', label: tr(locale, '远端优先', 'Remote Wins') },
     ],
   };
 }
@@ -683,22 +685,42 @@ function autoSyncSwitch(cfg, locale) {
   };
 }
 
-function syncIntervalItem(cfg, locale) {
-  return {
-    kind: 'segmented',
-    id: 'sync_interval',
-    label: tr(locale, '定时同步间隔', 'Scheduled Sync Interval'),
-    value: String(cfg.sync_interval || '10'),
-    options: [
-      { value: '10', label: tr(locale, '10 分钟', '10 min') },
-      { value: '30', label: tr(locale, '30 分钟', '30 min') },
-      { value: '60', label: tr(locale, '1 小时', '1 hour') },
-    ],
-    visible_when: { control_id: 'auto_sync', equals: true },
-  };
+export function syncIntervalChoice(cfg) {
+  const v = String(cfg.sync_interval || '10');
+  return VALID_SYNC_INTERVALS.includes(v) ? v : 'custom';
 }
 
-function fileSyncOptions(cfg, locale, supportsFormAutosave = false) {
+function syncIntervalItems(cfg, locale, supportsFormAutosave = false) {
+  const choice = syncIntervalChoice(cfg);
+  return [
+    {
+      kind: 'segmented',
+      id: 'sync_interval',
+      label: tr(locale, '定时同步间隔', 'Scheduled Sync Interval'),
+      value: choice,
+      options: [
+        { value: '10', label: tr(locale, '10 分钟', '10 min') },
+        { value: '30', label: tr(locale, '30 分钟', '30 min') },
+        { value: '60', label: tr(locale, '1 小时', '1 hour') },
+        { value: 'custom', label: tr(locale, '自定义', 'Custom') },
+      ],
+      visible_when: { control_id: 'auto_sync', equals: true },
+    },
+    withAutosave(
+      {
+        kind: 'input',
+        id: 'sync_interval_custom',
+        label: tr(locale, '自定义间隔（分钟）', 'Custom interval (min)'),
+        value: choice === 'custom' ? String(cfg.sync_interval) : String(cfg.sync_interval_custom || '15'),
+        placeholder: `${SYNC_INTERVAL_MIN}–${SYNC_INTERVAL_MAX}`,
+        visible_when: { control_id: 'sync_interval', equals: 'custom' },
+      },
+      supportsFormAutosave
+    ),
+  ];
+}
+
+function fileSyncOptions(cfg, locale, supportsFormAutosave = false, supportsMultilineInput = false) {
   return [
     withAutosave(
       {
@@ -716,8 +738,16 @@ function fileSyncOptions(cfg, locale, supportsFormAutosave = false) {
         id: 'ignore_patterns',
         label: tr(locale, '忽略规则', 'Ignore rules'),
         layout: 'stacked',
-        value: String(cfg.ignore_patterns ?? '').replace(/\n/g, '\\n'),
-        placeholder: tr(locale, '用 \\n 分隔，例如 *.mp4\\nassets/videos/*', 'Separate with \\n, e.g. *.mp4\\nassets/videos/*'),
+        ...(supportsMultilineInput
+          ? {
+              multiline: true,
+              value: String(cfg.ignore_patterns ?? ''),
+              placeholder: tr(locale, '每行一条，例如 *.mp4', 'One rule per line, e.g. *.mp4'),
+            }
+          : {
+              value: String(cfg.ignore_patterns ?? '').replace(/\n/g, '\\n'),
+              placeholder: tr(locale, '用 \\n 分隔，例如 *.mp4\\nassets/videos/*', 'Separate with \\n, e.g. *.mp4\\nassets/videos/*'),
+            }),
       },
       supportsFormAutosave
     ),
@@ -1227,7 +1257,7 @@ function buildStatusActionRow(ctx, protocol, c) {
 }
 
 function buildLegacyCards(ctx, c) {
-  const { locale, supportsSystem, supportsFormAutosave = false, downloadsDir, homeDir } = ctx;
+  const { locale, supportsSystem, supportsFormAutosave = false, supportsMultilineInput = false, downloadsDir, homeDir } = ctx;
   const protocol = c.protocol;
   const targetItems = [
     {
@@ -1346,8 +1376,8 @@ function buildLegacyCards(ctx, c) {
   targetItems.push(
     conflictPolicyItem(c, locale),
     autoSyncSwitch(c, locale),
-    syncIntervalItem(c, locale),
-    ...fileSyncOptions(c, locale, supportsFormAutosave)
+    ...syncIntervalItems(c, locale, supportsFormAutosave),
+    ...fileSyncOptions(c, locale, supportsFormAutosave, supportsMultilineInput)
   );
 
   if (supportsFormAutosave) {
@@ -1387,6 +1417,7 @@ export function buildSettingsPage(ctx, cfg = null) {
     supportsProgressBar = false,
     supportsSegmentedStatus = false,
     supportsFormAutosave = false,
+    supportsMultilineInput = false,
     supportsSystem = true,
     lastStatus = '',
   } = ctx;
@@ -1664,8 +1695,8 @@ export function buildSettingsPage(ctx, cfg = null) {
       items: [
         conflictPolicyItem(c, locale),
         autoSyncSwitch(c, locale),
-        syncIntervalItem(c, locale),
-        ...fileSyncOptions(c, locale, supportsFormAutosave),
+        ...syncIntervalItems(c, locale, supportsFormAutosave),
+        ...fileSyncOptions(c, locale, supportsFormAutosave, supportsMultilineInput),
       ],
     };
     if (supportsSystem) {

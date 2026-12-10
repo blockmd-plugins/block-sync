@@ -2062,7 +2062,7 @@ export function createWebDAVSyncEngine({
     return false;
   };
 
-  const resolveConflictPair = (relPath, localText, remoteText, baseHash, policy = 'keep_both') => {
+  const resolveConflictPair = (relPath, localText, remoteText, baseHash, policy = 'local_first') => {
     const rpc = getRpc();
     const localHash = sha256Text(localText, rpc);
     const remoteHash = sha256Text(remoteText, rpc);
@@ -2427,7 +2427,7 @@ export function createWebDAVSyncEngine({
       scope = 'all';
     }
     const cfg = scope !== ((rawCfg && rawCfg.sync_scope) || 'all') ? { ...rawCfg, sync_scope: scope } : rawCfg;
-    const policy = cfg.conflict_policy || 'keep_both';
+    const policy = cfg.conflict_policy || 'local_first';
 
     const skips = createSyncSkips(cfg, loc, skipRound);
     let localSnapshot = null;
@@ -2872,7 +2872,7 @@ export function createWebDAVSyncEngine({
   const assessDangerousChanges = (plan, cfg, nbLabelVal = '') => {
     if (!plan.remote_inspected) return [];
     const items = [];
-    const policy = plan.policy || cfg.conflict_policy || 'keep_both';
+    const policy = plan.policy || cfg.conflict_policy || 'local_first';
     const m = planRiskMetrics(plan);
 
     if (plan.is_first_sync && !plan.has_existing_baseline) {
@@ -2921,7 +2921,7 @@ export function createWebDAVSyncEngine({
   const assessBatchDangerousChanges = (batch, cfg) => {
     const reasonItems = [];
     const multi = batch.plans.length > 1;
-    const policy = cfg.conflict_policy || 'keep_both';
+    const policy = cfg.conflict_policy || 'local_first';
     let totalRmMiss = 0;
     let totalLocMiss = 0;
     let totalPullWrites = 0;

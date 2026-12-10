@@ -2279,7 +2279,7 @@ export function pairOrphanBaseKeys(
 }
 
 /** Resolve a 3-way conflict pair for a single note. */
-export function resolveConflictPair(callHost, relPath, localText, remoteText, baseHash, policy = 'keep_both') {
+export function resolveConflictPair(callHost, relPath, localText, remoteText, baseHash, policy = 'local_first') {
   const localHash = sha256Text(localText, callHost);
   const remoteHash = sha256Text(remoteText, callHost);
   if (localHash === remoteHash) return ['skip', localText, null, localHash];
@@ -2735,7 +2735,7 @@ export function computeThreeWaySyncPlan({
 } = {}) {
   const rpc = resolveCallHost(callHost);
   const scope = cfg.sync_scope || 'all';
-  const policy = cfg.conflict_policy || 'keep_both';
+  const policy = cfg.conflict_policy || 'local_first';
   const candidateLegacyKeys = [legacyKey, ...(legacyAliases || [])].filter(Boolean);
   const homeDir = configStore ? configStore.state.homeDir : '';
   const evalState = evaluateBaselineState(configStore, {
@@ -3382,7 +3382,7 @@ export function planRiskMetrics(callHost, plan) {
 export function assessDangerousChanges(callHost, plan, cfg, nbLabelVal = '') {
   if (!plan.remote_inspected) return [];
   const items = [];
-  const policy = plan.policy || cfg.conflict_policy || 'keep_both';
+  const policy = plan.policy || cfg.conflict_policy || 'local_first';
   const m = planRiskMetrics(callHost, plan);
 
   if (plan.is_first_sync && !plan.has_existing_baseline) {
@@ -3432,7 +3432,7 @@ export function assessDangerousChanges(callHost, plan, cfg, nbLabelVal = '') {
 export function assessBatchDangerousChanges(callHost, batch, cfg) {
   const reasonItems = [];
   const multi = batch.plans.length > 1;
-  const policy = cfg.conflict_policy || 'keep_both';
+  const policy = cfg.conflict_policy || 'local_first';
   let totalRmMiss = 0;
   let totalLocMiss = 0;
   let totalPullWrites = 0;

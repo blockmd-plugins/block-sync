@@ -26,9 +26,20 @@ export const PROTOCOL_ENABLED_KEYS = Object.freeze({
   webdav: 'webdav_enabled',
   git: 'git_enabled',
 });
-export const VALID_CONFLICT_POLICIES = Object.freeze(['keep_both', 'remote_first', 'local_first']);
+export const VALID_CONFLICT_POLICIES = Object.freeze(['local_first', 'remote_first']);
 export const VALID_GIT_AUTHS = Object.freeze(['ssh', 'token']);
 export const VALID_SYNC_INTERVALS = Object.freeze(['10', '30', '60']);
+export const SYNC_INTERVAL_MIN = 5;
+export const SYNC_INTERVAL_MAX = 1440;
+
+/** Parse a sync interval in whole minutes (5–1440); returns '' when invalid. */
+export function normalizeSyncIntervalMinutes(value) {
+  const text = String(value ?? '').trim();
+  if (!/^\d+$/.test(text)) return '';
+  const n = Number.parseInt(text, 10);
+  if (!Number.isFinite(n)) return '';
+  return String(Math.min(SYNC_INTERVAL_MAX, Math.max(SYNC_INTERVAL_MIN, n)));
+}
 export const SYNC_INTERVAL_EVENT = 'plugin.sync_interval';
 export const DELETE_GUARD_THRESHOLD = 5;
 export const MAX_LOG_ENTRIES = 100;
@@ -315,11 +326,12 @@ export const DEFAULT_CONFIG = Object.freeze({
   git_token: '',
   auto_sync: true,
   sync_interval: '10',
+  sync_interval_custom: '15',
   system_notifications: true,
   sync_assets: true,
   max_file_size_mb: DEFAULT_MAX_FILE_SIZE_MB,
   ignore_patterns: DEFAULT_IGNORE_PATTERNS,
-  conflict_policy: 'keep_both',
+  conflict_policy: 'local_first',
   delete_guard: true,
   defaults_rev: CONFIG_DEFAULTS_REV,
 });
@@ -708,8 +720,14 @@ export function normalizeConfig(
     merged.git_auth = gitAuth;
   }
 
-  const interval = String(raw.sync_interval ?? merged.sync_interval ?? '').trim();
-  merged.sync_interval = VALID_SYNC_INTERVALS.includes(interval) ? interval : DEFAULT_CONFIG.sync_interval;
+  const customInterval = Object.hasOwn(raw, 'sync_interval_custom') ? raw.sync_interval_custom : merged.sync_interval_custom;
+  merged.sync_interval_custom =
+    normalizeSyncIntervalMinutes(customInterval) ||
+    normalizeSyncIntervalMinutes(merged.sync_interval_custom) ||
+    DEFAULT_CONFIG.sync_interval_custom;
+  let interval = String(raw.sync_interval ?? merged.sync_interval ?? '').trim();
+  if (interval === 'custom') interval = merged.sync_interval_custom;
+  merged.sync_interval = normalizeSyncIntervalMinutes(interval) || DEFAULT_CONFIG.sync_interval;
   merged.max_file_size_mb = normalizeMaxFileSizeMb(Object.hasOwn(raw, 'max_file_size_mb') ? raw.max_file_size_mb : merged.max_file_size_mb);
   const ignorePatterns = Object.hasOwn(raw, 'ignore_patterns') ? raw.ignore_patterns : merged.ignore_patterns;
   merged.ignore_patterns = typeof ignorePatterns === 'string' ? ignorePatterns.replace(/\r\n|\\n/g, '\n') : '';
@@ -729,9 +747,7 @@ export function normalizeConfig(
   }
 
   const policy = raw.conflict_policy ?? merged.conflict_policy;
-  if (VALID_CONFLICT_POLICIES.includes(policy)) {
-    merged.conflict_policy = policy;
-  }
+  merged.conflict_policy = VALID_CONFLICT_POLICIES.includes(policy) ? policy : DEFAULT_CONFIG.conflict_policy;
 
   merged.mirror_dir = resolveMirrorDir(merged, downloadsDir, homeDir);
 
