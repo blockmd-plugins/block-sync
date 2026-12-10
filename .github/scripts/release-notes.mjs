@@ -61,9 +61,17 @@ if (!commits.length) {
 
 const system = `你是 Block 笔记应用插件「${nameZh}」（${nameEn}）的发版编辑。插件简介：${summaryZh}（${summaryEn}）。只根据给定的提交写这一版的正式更新说明，每条提交恰好一条，不能合并掉，也不能漏掉。构建、CI、发版脚本、打包可以归入 Other，但每条仍要单独写一句。
 
+每条必须以「功能位置」开头，告诉读者去插件的哪里能看到这个变化，格式与 Block 主应用的更新说明一致：
+
+- 格式：中文 \`- 功能位置：具体变化。\`（中文全角冒号），英文 \`- Area: What changed.\`（英文冒号后有空格）。
+- 功能位置是用户在这个插件里能找到的地方或功能名，2～8 个汉字或 1～4 个英文单词，例如「设置页」「Git 同步」「WebDAV 同步」「冲突处理」「同步日志」「侧边栏」「编辑器」「快捷键」「图标」「主题」；英文对应 "Settings"、"Git Sync"、"WebDAV Sync"、"Conflicts"、"Sync Log"、"Sidebar"、"Editor"、"Shortcuts"、"Icons"、"Themes"。构建、CI、发版这类条目用「发版流程」/"Release"。
+- 冒号后写具体变化，说清改了什么、用户会感受到什么，不要只重复位置名，也不要再写一遍插件名。
+- 中英两边同一条的功能位置意思一致。
+
 提交标题是开发者写的英文简写，不能照抄。先弄清这条提交对使用者意味着什么，再分别写英文和中文：
 
-- 英文：完整、正式的句子，像正规产品的发版说明，主语清楚，例如 "Sync now resumes an interrupted upload instead of starting over."。
+- 英文：完整、正式的句子，像正规产品的发版说明，例如 "WebDAV Sync: An interrupted upload now resumes instead of starting over."。
+- 用使用者听得懂的话，不要写基线、指纹、哈希、引用、RPC、配置键这类内部实现词；实在要提，换成用户能感受到的效果。
 - 中文：把同一条意思用正式、通顺的简体中文写出来，具体说清改了什么、在哪里能感受到。不要逐词硬译，不要写「修复了一处细节问题」这类空泛套话。
 - 两种语言说的是同一件事，信息量一致。
 
@@ -116,8 +124,14 @@ function validate(raw) {
     const z = zhSec[i];
     if (ZH_SECTIONS[EN_SECTIONS.indexOf(s.name)] !== z.name) throw new Error("中英分类不对应");
     if (s.items.length !== z.items.length || !s.items.length) throw new Error(`分类 ${s.name} 条目数量不一致`);
-    for (const item of s.items) if (CJK.test(item)) throw new Error(`英文行含中文：${item}`);
-    for (const item of z.items) if (!HAN.test(item)) throw new Error(`中文行没有中文：${item}`);
+    for (const item of s.items) {
+      if (CJK.test(item)) throw new Error(`英文行含中文：${item}`);
+      if (!/^[A-Za-z0-9][^:]{0,40}: \S/.test(item)) throw new Error(`英文行缺少 "Area: " 开头：${item}`);
+    }
+    for (const item of z.items) {
+      if (!HAN.test(item)) throw new Error(`中文行没有中文：${item}`);
+      if (!/^[^：:]{2,16}：\S/.test(item)) throw new Error(`中文行缺少「功能位置：」开头：${item}`);
+    }
     total += s.items.length;
   });
   if (total !== commits.length) throw new Error(`条目数 ${total}/${commits.length}`);
@@ -133,7 +147,7 @@ async function tryProvider({ model, url, timeoutMs, reasoningEffort }) {
     const messages = [{ role: "system", content: system }, { role: "user", content: asked }];
     if (lastRaw) {
       messages.push({ role: "assistant", content: lastRaw });
-      messages.push({ role: "user", content: `The previous draft failed validation (${lastError}). Rewrite it: one bullet per commit, one language per line, English above ---, Simplified Chinese below. Output markdown only.` });
+      messages.push({ role: "user", content: `The previous draft failed validation (${lastError}). Rewrite it: one bullet per commit, each starting with its area ("Area: ..." / "功能位置：..."), one language per line, English above ---, Simplified Chinese below. Output markdown only.` });
     }
     try {
       const res = await fetch(url, {
