@@ -150,14 +150,13 @@ export function buildGitEnv({ cfg = null, args = [], locale = 'zh', baseEnv = nu
   const op = Array.isArray(args) && args.length > 0 ? String(args[0] || '') : '';
   let encoded = '';
 
+  // Non-secret settings travel as `-c` args: the host only lets a few keys
+  // (credentials headers, identity) through GIT_CONFIG_* env vars.
+  const configArgs = [];
   if (op === 'push') {
     // Git's sparse pack walk can miss uninteresting trees (seen with Unicode paths)
     // and resend most of the repo, making pushes time out on slow links.
-    let count = Number.parseInt(String(env.GIT_CONFIG_COUNT || '0'), 10);
-    if (!Number.isFinite(count) || count < 0) count = 0;
-    env[`GIT_CONFIG_KEY_${count}`] = 'pack.useSparse';
-    env[`GIT_CONFIG_VALUE_${count}`] = 'false';
-    env.GIT_CONFIG_COUNT = String(count + 1);
+    configArgs.push('-c', 'pack.useSparse=false');
   }
 
   if (
@@ -174,19 +173,13 @@ export function buildGitEnv({ cfg = null, args = [], locale = 'zh', baseEnv = nu
     }
     let count = Number.parseInt(String(env.GIT_CONFIG_COUNT || '0'), 10);
     if (!Number.isFinite(count) || count < 0) count = 0;
-    const pairs = [
-      [`http.${target}.extraHeader`, `Authorization: Basic ${encoded}`],
-      [`http.${target}.followRedirects`, 'false'],
-    ];
-    for (const [k, v] of pairs) {
-      env[`GIT_CONFIG_KEY_${count}`] = k;
-      env[`GIT_CONFIG_VALUE_${count}`] = v;
-      count += 1;
-    }
-    env.GIT_CONFIG_COUNT = String(count);
+    env[`GIT_CONFIG_KEY_${count}`] = `http.${target}.extraHeader`;
+    env[`GIT_CONFIG_VALUE_${count}`] = `Authorization: Basic ${encoded}`;
+    env.GIT_CONFIG_COUNT = String(count + 1);
+    configArgs.push('-c', `http.${target}.followRedirects=false`);
   }
 
-  return { env, encoded, token };
+  return { env, encoded, token, configArgs };
 }
 
 /** Execute a git command via host.exec.run and desensitize any secret output. */
@@ -203,10 +196,10 @@ export function runGit(
   } = {}
 ) {
   const rpc = resolveCallHost(callHost);
-  const { env, encoded, token } = buildGitEnv({ cfg, args, locale, baseEnv: extraEnv });
+  const { env, encoded, token, configArgs } = buildGitEnv({ cfg, args, locale, baseEnv: extraEnv });
   const params = {
     program: 'git',
-    args: Array.isArray(args) ? args.map((a) => String(a)) : [],
+    args: [...configArgs, ...(Array.isArray(args) ? args.map((a) => String(a)) : [])],
     env,
     timeout_ms: Math.max(1000, Math.round(timeoutMs)),
   };
