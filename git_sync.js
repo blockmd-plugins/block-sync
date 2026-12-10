@@ -336,6 +336,34 @@ export function gitErrorMessage(locale, rawText, fallback = '') {
   if (lower.includes('submodule') && /conflict|merge|unmerged|entry/.test(lower)) {
     return tr(locale, `Git 子模块冲突。请在仓库中解决子模块引用冲突并完成 Git 操作。\n${detail}`, `Git submodule conflict. Resolve the submodule reference in the repository and finish the Git operation.\n${detail}`);
   }
+  if (lower.includes('forbidden git config key')) {
+    return tr(locale, 'Block 版本过旧，请更新 Block 后重试', 'Block is out of date; update Block and try again');
+  }
+  if (lower.includes('exec_allowlist') || lower.includes('executable file not found') || lower.includes('program is invalid')) {
+    return tr(locale, '未找到 Git，请先安装 Git 后重试', 'Git was not found; install Git and try again');
+  }
+  if (lower.includes('must be within an authorized directory')) {
+    return tr(locale, '没有该目录的访问权限，请在设置里重新选择笔记本目录', 'No access to this folder; pick the notebook folder again in Settings');
+  }
+  if (lower.includes('host key verification failed')) {
+    return tr(
+      locale,
+      'SSH 主机指纹未确认，请在终端运行一次 ssh -T git@github.com 并输入 yes',
+      'SSH host key not trusted yet; run ssh -T git@github.com once in Terminal and answer yes'
+    );
+  }
+  if (/stale info|fetch first|non-fast-forward|\[rejected\]/.test(lower)) {
+    return tr(locale, '远端刚有新的提交，下次同步会自动合并', 'The remote just received new commits; the next sync merges them automatically');
+  }
+  if (lower.includes("couldn't find remote ref")) {
+    return tr(locale, '远端没有这个分支，请检查分支名', 'The branch does not exist on the remote; check the branch name');
+  }
+  if (lower.includes('src refspec') && lower.includes('does not match')) {
+    return tr(locale, '本地没有这个分支，请检查分支名', 'The branch does not exist locally; check the branch name');
+  }
+  if (lower.includes('does not appear to be a git repository')) {
+    return tr(locale, '仓库地址无效，请检查仓库地址', 'Invalid repository URL; check the address');
+  }
   if (lower.includes('permission denied (publickey)')) {
     return tr(
       locale,
@@ -361,7 +389,7 @@ export function gitErrorMessage(locale, rawText, fallback = '') {
       'Authentication failed; check your access token or repository permissions'
     );
   }
-  if (lower.includes('repository not found') || lower.includes('returned error: 404')) {
+  if (lower.includes('repository not found') || lower.includes('returned error: 404') || lower.includes('could not read from remote repository')) {
     return tr(
       locale,
       '未找到远端仓库，请检查仓库地址和访问权限',
@@ -861,6 +889,55 @@ export function gitRemoteHeads(
   return [true, heads];
 }
 
+/** Author/committer identity for commits Block Sync creates. */
+function syncCommitEnv() {
+  return {
+    GIT_AUTHOR_NAME: 'Block Sync',
+    GIT_AUTHOR_EMAIL: 'sync@blockmd.local',
+    GIT_COMMITTER_NAME: 'Block Sync',
+    GIT_COMMITTER_EMAIL: 'sync@blockmd.local',
+  };
+}
+
+/**
+ * Fold unpushed sync commits onto the fetched remote head as one commit.
+ * The policy picks the winner of conflicting hunks; when Git cannot settle a
+ * conflict (e.g. edit vs delete) local_first keeps the local tree as is.
+ * Returns the new commit oid, or '' when the branch should be left alone.
+ */
+function foldUnpushedOntoRemote(callHost, repo, branch, localOid, remoteOid, policy, { cfg = null, locale = 'zh' } = {}) {
+  const localWins = policy !== 'remote_first';
+  let tree = '';
+  const mt = runGit(
+    callHost,
+    ['merge-tree', '--write-tree', '-X', localWins ? 'ours' : 'theirs', localOid, remoteOid],
+    { cwd: repo, cfg, locale, timeoutMs: 30000 }
+  );
+  if (mt.returncode === 0) {
+    tree = String(mt.stdout || '').split(/\r?\n/)[0].trim();
+  }
+  if (!/^[0-9a-f]{40,64}$/.test(tree)) {
+    if (!localWins) return '';
+    const lt = runGit(callHost, ['rev-parse', '--verify', `${localOid}^{tree}`], { cwd: repo, cfg, locale });
+    tree = lt.returncode === 0 ? lt.stdout.trim() : '';
+    if (!tree) return '';
+  }
+  const ct = runGit(callHost, ['commit-tree', tree, '-p', remoteOid, '-m', 'sync: update markdown notes'], {
+    cwd: repo,
+    cfg,
+    locale,
+    extraEnv: syncCommitEnv(),
+  });
+  const newOid = ct.returncode === 0 ? ct.stdout.trim() : '';
+  if (!newOid) return '';
+  const ur = runGit(
+    callHost,
+    ['update-ref', '-m', 'sync: update markdown notes', `refs/heads/${branch}`, newOid, localOid],
+    { cwd: repo, cfg, locale }
+  );
+  return ur.returncode === 0 ? newOid : '';
+}
+
 /** Ensure every unpushed commit on branch was created by Block Sync. */
 export function verifyGitPushHistory(callHost, repo, branch, head, remote, cfg, locale = 'zh') {
   const revRange = remote ? `${remote}..${head}` : head;
@@ -1355,7 +1432,16 @@ export function prepareGitRepo(
             });
             const aheadN = aheadP.returncode === 0 ? Number.parseInt(aheadP.stdout.trim() || '0', 10) || 0 : 0;
             const behindN = behindP.returncode === 0 ? Number.parseInt(behindP.stdout.trim() || '0', 10) || 0 : 0;
-            if (aheadN > 0) {
+            const folded =
+              aheadN > 0 && (behindN > 0 || aheadN > 1)
+                ? foldUnpushedOntoRemote(rpc, activeRepoDir, branch, localOid, remoteRef, cfg?.conflict_policy, {
+                    cfg,
+                    locale,
+                  })
+                : '';
+            if (folded) {
+              preserveUnpushedLocal = true;
+            } else if (aheadN > 0) {
               if (behindN === 0) {
                 const expOidP = runGit(rpc, ['rev-parse', '--verify', remoteRef], { cwd: activeRepoDir, cfg, locale });
                 const expOid = expOidP.returncode === 0 ? expOidP.stdout.trim() : '';
@@ -2270,12 +2356,7 @@ export function commitAndPushGit(
     }
 
     const newTree = buildGitTreeFromChanges(rpc, repoRoot, oldTree, changedEntries, { cfg, locale });
-    const commitEnv = {
-      GIT_AUTHOR_NAME: 'Block Sync',
-      GIT_AUTHOR_EMAIL: 'sync@blockmd.local',
-      GIT_COMMITTER_NAME: 'Block Sync',
-      GIT_COMMITTER_EMAIL: 'sync@blockmd.local',
-    };
+    const commitEnv = syncCommitEnv();
     const ctArgs = ['commit-tree', newTree, '-m', 'sync: update markdown notes'];
     if (oldHead) ctArgs.push('-p', oldHead);
     const ctProc = runGit(rpc, ctArgs, { cwd: repoRoot, cfg, locale, extraEnv: commitEnv });
@@ -2440,7 +2521,7 @@ export function commitAndPushGit(
         );
         if (pushProc.returncode !== 0) {
           const err = gitErrorMessage(locale, pushProc.stderr || pushProc.stdout, tr(locale, 'push 失败', 'Push failed'));
-          throw new Error(tr(locale, `已提交到本地 Git，但远端推送未完成: ${err}`, `Committed locally. Git push failed: ${err}`));
+          throw new Error(tr(locale, `已保存到本地，推送到远端失败：${err}`, `Saved locally, but pushing to the remote failed: ${err}`));
         }
         recordGitSyncedBranch(rpc, repoRoot, branch, headOid, { remoteName, cfg, locale });
         if (isManagedGitDir(repoRoot, dataDir)) {

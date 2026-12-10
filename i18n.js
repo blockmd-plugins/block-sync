@@ -61,10 +61,46 @@ export function sanitizeErrorText(exc) {
   return 'Error';
 }
 
+// Common English low-level errors and their plain Chinese meaning.
+const COMMON_ERROR_ZH = [
+  [/forbidden git config key/, 'Block 版本过旧，请更新 Block 后重试'],
+  [/permission denied \(publickey\)|could not read from remote repository/, 'SSH 密钥认证失败，请检查本机 SSH 密钥和仓库权限'],
+  [/host key verification failed/, 'SSH 主机指纹未确认，请在终端运行一次 ssh -T git@github.com 并输入 yes'],
+  [/exec_allowlist|executable file not found/, '未找到 Git，请先安装 Git 后重试'],
+  [/must be within an authorized directory|outside (the )?authorized/, '没有该目录的访问权限，请在设置里重新选择目录'],
+  [/no space left|\benospc\b/, '磁盘空间不足，请清理后重试'],
+  [/\b507\b|insufficient storage/, '网盘空间已满，请清理后重试'],
+  [/\b401\b|unauthorized/, '账号或密码错误，请检查后重试'],
+  [/\b403\b|forbidden/, '没有访问权限，请检查账号权限'],
+  [/\b404\b|not found/, '远端路径不存在，请检查地址'],
+  [/x509|certificate/, '服务器证书无效，请检查地址是否正确'],
+  [/no such host|could not resolve host|connection refused|network is unreachable|no route to host/, '无法连接服务器，请检查地址和网络'],
+  [/deadline exceeded|timed out|timeout/, '操作超时，请检查网络后重试'],
+  [/connection reset|broken pipe|unexpected eof|\beof\b/, '网络连接中断，请重试'],
+  [/permission denied|operation not permitted|\beacces\b|\beperm\b/, '没有读写权限，请检查文件夹权限'],
+  [/no such file or directory|\benoent\b/, '文件或文件夹不存在，可能已被移动或删除'],
+];
+
+function translateCommonError(text) {
+  const lower = text.toLowerCase();
+  for (const [re, zh] of COMMON_ERROR_ZH) {
+    if (re.test(lower)) return zh;
+  }
+  return '';
+}
+
 export function localizeError(locale, detail) {
   const text = String(detail ?? '');
-  if (isEnglishLocale(locale) && hasChineseText(text)) {
-    return 'The underlying error is unavailable in English';
+  if (isEnglishLocale(locale)) {
+    return hasChineseText(text) ? 'The underlying error is unavailable in English' : text;
+  }
+  if (!text || !/[a-z]{3}/i.test(text)) return text;
+  if (!hasChineseText(text)) return translateCommonError(text) || text;
+  // "中文前缀: english detail" -> translate only the English tail.
+  const m = text.match(/^(.*[\u4e00-\u9fff][^:：]*[:：]\s*)([^\u4e00-\u9fff]+)$/s);
+  if (m) {
+    const zh = translateCommonError(m[2]);
+    if (zh) return `${m[1]}${zh}`;
   }
   return text;
 }
