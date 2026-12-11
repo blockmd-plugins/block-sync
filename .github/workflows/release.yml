@@ -10,6 +10,10 @@ on:
         description: "Force publish a new patch release even without new package changes"
         type: boolean
         default: false
+      notes_only:
+        description: "Only try writing release notes from the latest commits; nothing is published"
+        type: boolean
+        default: false
   push:
     tags:
       - "v*"
@@ -25,7 +29,6 @@ concurrency:
 jobs:
   release:
     runs-on: ubuntu-24.04
-    environment: release-notes
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
@@ -37,8 +40,16 @@ jobs:
         with:
           node-version: "22"
 
+      - name: Try release notes without publishing
+        if: inputs.notes_only == true
+        run: |
+          git log --no-merges -3 --format='- %s (`%h`)' > release-notes.md
+          node .github/scripts/release-notes.mjs release-notes.md
+          tee -a "$GITHUB_STEP_SUMMARY" < release-notes.md
+
       - name: Plan version and package plugin
         id: plan
+        if: inputs.notes_only != true
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
@@ -2288,42 +2299,11 @@ jobs:
           });
           NODE
 
-      # 更新说明只经 tailnet 用 Magpie：Mac 在线先用 Mac 的 agy-cli/gemini-4-hydrogen（maotiao，medium），再 VPS gpt-6-luna（high）、claude-haiku-5-5（medium）、grok/grok-4.7-build-fast、cursor/grok-4.7@256k。
-      # 与 Block 主仓 scripts/release/release-notes.mjs 的顺序保持一致；不要用 Google AI Studio key。
-      - name: Join tailnet
-        id: tailscale
-        if: steps.plan.outputs.should_release == 'yes'
-        continue-on-error: true
-        uses: tailscale/github-action@064b10558093f38325e838ddea35486bdc6b1d5c # v4.4.0
-        with:
-          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
-          audience: ${{ secrets.TS_AUDIENCE }}
-          tags: tag:ci-release-notes
-          version: "1.104.4"
-          ping: ${{ secrets.MAGPIE_HOST }}
-          timeout: 1m
-          retry: "2"
-          args: --shields-up
-
+      # 更新说明经 https://ci-ai.cooool.top（Cloudflare → VPS Magpie group/low）生成，用本 job 的 OIDC 令牌鉴权，
+      # 不加入 Tailscale、不需要 Secret。网关只认各插件仓 main / 版本标签上的 release.yml，改文件名要同步改网关。
       - name: Write release notes with AI
         if: steps.plan.outputs.should_release == 'yes'
-        env:
-          TAILNET: ${{ steps.tailscale.outcome }}
-          MAGPIE_BASE_URL: ${{ secrets.MAGPIE_BASE_URL }}
-          MAC_MAGPIE_BASE_URL: ${{ secrets.MAC_MAGPIE_BASE_URL }}
         run: |
-          reach_url() {
-            local hp host port
-            hp=$(node -e 'const u = new URL(process.argv[1] || ""); console.log(u.hostname, u.port || (u.protocol === "https:" ? 443 : 80));' "$1" 2>/dev/null || true)
-            read -r host port <<< "$hp"
-            [ -n "$host" ] && [ -n "$port" ] && timeout "$2" bash -c 'echo >/dev/tcp/"$1"/"$2"' _ "$host" "$port" 2>/dev/null && echo yes || echo no
-          }
-          if [ "$TAILNET" = "success" ]; then
-            export MAGPIE_REACHABLE=$(reach_url "$MAGPIE_BASE_URL" 10)
-            export MAC_MAGPIE_REACHABLE=$(reach_url "$MAC_MAGPIE_BASE_URL" 8)
-          else
-            export MAGPIE_REACHABLE=no MAC_MAGPIE_REACHABLE=no
-          fi
           node .github/scripts/release-notes.mjs release-notes.md
           cat release-notes.md >> "$GITHUB_STEP_SUMMARY"
 

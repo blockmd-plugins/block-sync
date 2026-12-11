@@ -1,40 +1,35 @@
 // 用 AI 把 release-notes.md 里的提交列表改写成正式的中英双语更新说明，原地覆盖。
-// 顺序：Mac Magpie agy-cli/gemini-4-hydrogen（maotiao 账号，medium，Mac 在线才用）→ VPS Magpie gpt-6-luna（high）→ VPS Magpie claude-haiku-5-5（medium）→ VPS Magpie grok/grok-4.7-build-fast → VPS Magpie cursor/grok-4.7@256k。
-// 全部失败就退出 1，停止发版，不用拼凑文案。不要用 Google AI Studio 的 Gemini key。
-// 本文件与 Block 主仓 scripts/release/release-notes.mjs 的模型顺序保持一致；各插件仓库共用同一份。
+// 唯一通道：Cloudflare CI 网关 → VPS Magpie group/low，用本 job 的 GitHub OIDC 令牌鉴权，不需要 Secret。
+// 换哪个模型、失败换下一个都由 VPS 上的路由组决定，这里不维护模型列表。与 Block 主仓 scripts/release/release-notes.mjs 一致。
+// 失败就退出 1，停止发版，不用拼凑文案。各插件仓库共用同一份。
 import { readFileSync, writeFileSync } from "node:fs";
 
-function isTailnetIPv4(hostname) {
-  const m = /^100\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(hostname);
-  if (!m) return false;
-  const b = Number(m[1]), c = Number(m[2]), d = Number(m[3]);
-  return b >= 64 && b <= 127 && c <= 255 && d <= 255;
+const CHAT_URL = "https://ci-ai.cooool.top/v1/chat/completions";
+const AUDIENCE = "cooool-ci-ai";
+const MODEL = "group/low";
+const MAX_ATTEMPTS = 3;
+const RETRY_DELAY_MS = 5_000;
+// group/low 可能落到推理模型：推理强度压到 low，单次留 150 秒。
+const TIMEOUT_MS = 150_000;
+
+// 每次请求前现取：OIDC 令牌几分钟就过期。
+async function oidcToken() {
+  const base = process.env.ACTIONS_ID_TOKEN_REQUEST_URL;
+  const token = process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN;
+  if (!base || !token) throw new Error("没有 OIDC 权限（job 需要 id-token: write）");
+  const url = new URL(base);
+  url.searchParams.set("audience", AUDIENCE);
+  const res = await fetch(url, {
+    headers: { authorization: `Bearer ${token}` },
+    redirect: "error",
+    signal: AbortSignal.timeout(15_000),
+  });
+  if (!res.ok) throw new Error(`获取 OIDC 令牌失败（HTTP ${res.status}）`);
+  const value = (await res.json())?.value;
+  if (!value) throw new Error("OIDC 令牌为空");
+  return value;
 }
 
-function resolveChatUrl(envName) {
-  const raw = String(process.env[envName] || "").trim();
-  if (!raw) return "";
-  let url;
-  try {
-    url = new URL(raw);
-  } catch {
-    return "";
-  }
-  const port = Number(url.port);
-  if (url.protocol !== "http:" || !isTailnetIPv4(url.hostname) || !Number.isInteger(port) || port < 1 || port > 65535) return "";
-  if (url.username || url.password || url.search || url.hash) return "";
-  const p = url.pathname.replace(/\/+$/, "");
-  if (p !== "" && p !== "/v1") return "";
-  return `${url.origin}/v1/chat/completions`;
-}
-
-const PROVIDERS = [
-  { model: "agy-cli/gemini-4-hydrogen", urlEnv: "MAC_MAGPIE_BASE_URL", gate: "MAC_MAGPIE_REACHABLE", gateReason: "Mac 不在线", timeoutMs: 120_000, reasoningEffort: "medium" },
-  { model: "gpt-6-luna", urlEnv: "MAGPIE_BASE_URL", gate: "MAGPIE_REACHABLE", gateReason: "CI 未连通 VPS Magpie", timeoutMs: 90_000, reasoningEffort: "high" },
-  { model: "claude-haiku-5-5", urlEnv: "MAGPIE_BASE_URL", gate: "MAGPIE_REACHABLE", gateReason: "CI 未连通 VPS Magpie", timeoutMs: 90_000, reasoningEffort: "medium" },
-  { model: "grok/grok-4.7-build-fast", urlEnv: "MAGPIE_BASE_URL", gate: "MAGPIE_REACHABLE", gateReason: "CI 未连通 VPS Magpie", timeoutMs: 90_000 },
-  { model: "cursor/grok-4.7@256k", urlEnv: "MAGPIE_BASE_URL", gate: "MAGPIE_REACHABLE", gateReason: "CI 未连通 VPS Magpie", timeoutMs: 90_000 },
-];
 const CJK = /[\u3000-\u303f\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff00-\uffef]/;
 const HAN = /[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/;
 const EN_SECTIONS = ["New", "Improvements", "Fixes", "Other"];
@@ -139,56 +134,50 @@ function validate(raw) {
   return `${render("English", enSec)}\n\n---\n\n${render("中文", zhSec)}\n`;
 }
 
-async function tryProvider({ model, url, timeoutMs, reasoningEffort }) {
+async function generate() {
   const asked = `These are the only commits in this release of the ${nameEn} plugin (${commits.length}):\n\n${commits.map((c) => `- ${c}`).join("\n")}`;
   let lastRaw = "";
   let lastError = "没有生成结果";
-  for (let attempt = 1; attempt <= 2; attempt += 1) {
+  for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt += 1) {
     const messages = [{ role: "system", content: system }, { role: "user", content: asked }];
     if (lastRaw) {
       messages.push({ role: "assistant", content: lastRaw });
       messages.push({ role: "user", content: `The previous draft failed validation (${lastError}). Rewrite it: one bullet per commit, each starting with its area ("Area: ..." / "功能位置：..."), one language per line, English above ---, Simplified Chinese below. Output markdown only.` });
     }
+    let raw = "";
     try {
-      const res = await fetch(url, {
+      const res = await fetch(CHAT_URL, {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: { "content-type": "application/json", authorization: `Bearer ${await oidcToken()}` },
         redirect: "error",
-        signal: AbortSignal.timeout(timeoutMs),
-        body: JSON.stringify({ model, temperature: 0.2, ...(reasoningEffort ? { reasoning_effort: reasoningEffort } : {}), messages }),
+        signal: AbortSignal.timeout(TIMEOUT_MS),
+        body: JSON.stringify({ model: MODEL, temperature: 0.2, reasoning_effort: "low", messages }),
       });
       const data = await res.json().catch(() => null);
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      if (!res.ok) {
+        const err = new Error(`HTTP ${res.status}`);
+        err.fatal = res.status < 500 && res.status !== 429;
+        throw err;
+      }
       const content = data?.choices?.[0]?.message?.content;
-      lastRaw = typeof content === "string" ? content : Array.isArray(content) ? content.map((p) => p?.text || "").join("") : "";
-      return validate(lastRaw);
+      raw = typeof content === "string" ? content : Array.isArray(content) ? content.map((p) => p?.text || "").join("") : "";
+      if (!raw.trim()) throw new Error("返回内容为空");
+      return { markdown: validate(raw), used: data?.model || MODEL };
     } catch (err) {
       lastError = err?.name === "TimeoutError" ? "请求超时" : String(err?.message || err).slice(0, 160);
-      if (!lastRaw) break;
+      if (err?.fatal) break;
+      if (raw.trim()) lastRaw = raw;
+      else if (attempt < MAX_ATTEMPTS) await new Promise((done) => setTimeout(done, RETRY_DELAY_MS));
     }
   }
   throw new Error(lastError);
 }
 
-const failures = [];
-for (const provider of PROVIDERS) {
-  if (process.env[provider.gate] === "no") {
-    failures.push(`${provider.model}：${provider.gateReason}`);
-    continue;
-  }
-  const url = resolveChatUrl(provider.urlEnv);
-  if (!url) {
-    failures.push(`${provider.model}：未配置合法的 ${provider.urlEnv}`);
-    continue;
-  }
-  try {
-    const markdown = await tryProvider({ ...provider, url });
-    writeFileSync(path, markdown);
-    console.log(`更新说明由 AI 模型 ${provider.model} 生成（${commits.length} 条提交）。`);
-    process.exit(0);
-  } catch (err) {
-    failures.push(`${provider.model}：${err.message}`);
-  }
+try {
+  const { markdown, used } = await generate();
+  writeFileSync(path, markdown);
+  console.log(`更新说明由 AI 模型 ${used} 生成（${commits.length} 条提交）。`);
+} catch (err) {
+  console.log(`::error title=release-notes::AI 没有生成更新说明（${MODEL}：${err.message}）。本次停止发版，不会用拼凑文案。`);
+  process.exit(1);
 }
-console.log(`::error title=release-notes::AI 没有生成更新说明（${failures.join("；")}）。本次停止发版，不会用拼凑文案。`);
-process.exit(1);
