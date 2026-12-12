@@ -32,6 +32,10 @@ async function oidcToken() {
 
 const CJK = /[\u3000-\u303f\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff00-\uffef]/;
 const HAN = /[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/;
+// 允许中文行自然保留 1～3 个单词的产品/界面专有名词，只拦明显的英文长句混入。
+const EN_CLAUSE = /[A-Za-z]{2,}(?:['’][A-Za-z]+)?(?:\s+[A-Za-z]+(?:['’][A-Za-z]+)?){3,}/;
+const EN_AREA = /^[A-Za-z0-9][A-Za-z0-9&'()/+\- ]{0,40}: \S/;
+const ZH_AREA = /^[^：:。\n]{2,18}：\S/;
 const EN_SECTIONS = ["New", "Improvements", "Fixes", "Other"];
 const ZH_SECTIONS = ["新功能", "改进", "修复", "其他"];
 
@@ -54,7 +58,7 @@ if (!commits.length) {
   process.exit(0);
 }
 
-const system = `你是 Block 笔记应用插件「${nameZh}」（${nameEn}）的发版编辑。插件简介：${summaryZh}（${summaryEn}）。只根据给定的提交写这一版的正式更新说明，每条提交恰好一条，不能合并掉，也不能漏掉。构建、CI、发版脚本、打包可以归入 Other，但每条仍要单独写一句。
+const system = `你是 Block 笔记应用插件「${nameZh}」（${nameEn}）的发版编辑。插件简介：${summaryZh}（${summaryEn}）。只根据给定的提交写这一版的正式更新说明，覆盖所有独立变化；修改同一个功能或连续微调同一问题的提交可以自然合并成一条，不要漏掉独立变化。构建、CI、发版脚本、打包等改动可简要归入 Other。
 
 每条必须以「功能位置」开头，告诉读者去插件的哪里能看到这个变化，格式与 Block 主应用的更新说明一致：
 
@@ -86,7 +90,21 @@ const system = `你是 Block 笔记应用插件「${nameZh}」（${nameEn}）的
 ### 修复
 ### 其他
 
-没有条目的分类整段省略。两边出现的分类要一一对应，同一分类里的条目数量和顺序一致。英文在上，中文在下。每条以 \`- \` 开头，一行一条，英文和中文都用句号结尾。同一行不要中英混写。不要提交号、文件名、命令或内部框架名。`;
+没有条目的分类整段省略。两边出现的分类要一一对应，同一分类里的条目数量和顺序一致。英文在上，中文在下。每条以 \`- \` 开头，一行一条，英文和中文都用句号结尾。中文行可以自然保留常见的产品或界面专有名词（如 macOS、Markdown、WebDAV、Git），但不要夹带整句英文。不要提交号、文件名、命令或内部框架名。`;
+
+function normalizeItem(raw, isZh) {
+  let item = String(raw || "").replace(/\*\*/g, "").replace(/`+/g, "").trim();
+  if (isZh) {
+    item = item.replace(/^([^：:。\n]{2,18})\s*[：:](?![/\\])\s*(\S)/, (_, area, first) => `${area.trim()}：${first}`);
+    item = item.replace(/[.!?]+$/, "。");
+    if (!/[。！？]$/.test(item)) item += "。";
+  } else {
+    item = item.replace(/^([A-Za-z0-9][A-Za-z0-9&'()/+\- ]{0,40})\s*[:：](?![/\\])\s*(\S)/, (_, area, first) => `${area.trim()}: ${first}`);
+    item = item.replace(/[。！？]+$/, ".");
+    if (!/[.!?]$/.test(item)) item += ".";
+  }
+  return item;
+}
 
 function validate(raw) {
   const text = String(raw || "").replace(/^```[a-z]*\n?|\n?```\s*$/g, "").trim();
@@ -94,26 +112,27 @@ function validate(raw) {
   if (parts.length !== 2) throw new Error("没有用 --- 分成英文和中文两段");
   const [en, zh] = parts.map((p) => p.trim());
   if (!/^## English\s*$/m.test(en) || !/^## 中文\s*$/m.test(zh)) throw new Error("缺少 ## English 或 ## 中文");
-  const read = (part, names) => {
-    const out = [];
+  const read = (part, names, isZh) => {
+    const buckets = names.map((name) => ({ name, items: [] }));
     let current = null;
     for (const line of part.split("\n").map((l) => l.trim()).filter(Boolean)) {
       if (line.startsWith("## ")) continue;
       const h = line.match(/^### (.+)$/);
       if (h) {
-        if (!names.includes(h[1].trim())) throw new Error(`未知分类 ${h[1]}`);
-        current = { name: h[1].trim(), items: [] };
-        out.push(current);
+        const idx = names.indexOf(h[1].trim());
+        if (idx < 0) throw new Error(`未知分类 ${h[1]}`);
+        current = buckets[idx];
         continue;
       }
-      if (!line.startsWith("- ") || !current) throw new Error(`多余的行 ${line}`);
-      current.items.push(line.slice(2).trim());
+      const bullet = line.match(/^[-*•]\s+(.+)$/);
+      if (!bullet || !current) throw new Error(`多余的行 ${line}`);
+      current.items.push(normalizeItem(bullet[1], isZh));
     }
-    return out;
+    return buckets.filter((b) => b.items.length > 0);
   };
-  const enSec = read(en, EN_SECTIONS);
-  const zhSec = read(zh, ZH_SECTIONS);
-  if (enSec.length !== zhSec.length) throw new Error("中英分类数量不一致");
+  const enSec = read(en, EN_SECTIONS, false);
+  const zhSec = read(zh, ZH_SECTIONS, true);
+  if (!enSec.length || enSec.length !== zhSec.length) throw new Error("中英分类数量不一致");
   let total = 0;
   enSec.forEach((s, i) => {
     const z = zhSec[i];
@@ -121,15 +140,17 @@ function validate(raw) {
     if (s.items.length !== z.items.length || !s.items.length) throw new Error(`分类 ${s.name} 条目数量不一致`);
     for (const item of s.items) {
       if (CJK.test(item)) throw new Error(`英文行含中文：${item}`);
-      if (!/^[A-Za-z0-9][^:]{0,40}: \S/.test(item)) throw new Error(`英文行缺少 "Area: " 开头：${item}`);
+      if (!EN_AREA.test(item)) throw new Error(`英文行缺少 "Area: " 开头：${item}`);
     }
     for (const item of z.items) {
       if (!HAN.test(item)) throw new Error(`中文行没有中文：${item}`);
-      if (!/^[^：:]{2,16}：\S/.test(item)) throw new Error(`中文行缺少「功能位置：」开头：${item}`);
+      if (EN_CLAUSE.test(item.replace(/https?:\/\/\S+/g, " "))) throw new Error(`中文行含大段英文：${item}`);
+      if (!ZH_AREA.test(item)) throw new Error(`中文行缺少「功能位置：」开头：${item}`);
     }
     total += s.items.length;
   });
-  if (total !== commits.length) throw new Error(`条目数 ${total}/${commits.length}`);
+  const minItems = commits.length <= 1 ? commits.length : Math.max(1, Math.ceil(commits.length * 0.5));
+  if (total < minItems) throw new Error(`条目数过少 ${total}/${commits.length}`);
   const render = (title, secs) => [`## ${title}`, ...secs.flatMap((s) => ["", `### ${s.name}`, "", ...s.items.map((it) => `- ${it}`)])].join("\n");
   return `${render("English", enSec)}\n\n---\n\n${render("中文", zhSec)}\n`;
 }
@@ -142,7 +163,7 @@ async function generate() {
     const messages = [{ role: "system", content: system }, { role: "user", content: asked }];
     if (lastRaw) {
       messages.push({ role: "assistant", content: lastRaw });
-      messages.push({ role: "user", content: `The previous draft failed validation (${lastError}). Rewrite it: one bullet per commit, each starting with its area ("Area: ..." / "功能位置：..."), one language per line, English above ---, Simplified Chinese below. Output markdown only.` });
+      messages.push({ role: "user", content: `The previous draft failed validation (${lastError}). Rewrite it: match sections and bullet counts between English and Chinese, start each bullet with its area ("Area: ..." / "功能位置：..."), keep English above --- and Simplified Chinese below. Output markdown only.` });
     }
     let raw = "";
     try {
