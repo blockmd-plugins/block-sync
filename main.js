@@ -2355,6 +2355,7 @@ function createSyncController() {
       for (const kn of known) {
         migrateLegacyRecoveryDirs(callHost, kn.path, {
           dataDir,
+          scanNested: true,
           extraHashRoots: Array.isArray(kn.previous_paths) ? kn.previous_paths : [],
         });
       }

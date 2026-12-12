@@ -1194,87 +1194,6 @@ export function withTargetLock(
   }
 }
 
-function findGitWorktreeAndDir(callHost, startDir) {
-  let cur = trimTrailingSlash(startDir);
-  while (cur) {
-    const gitEntry = posixJoin(cur, '.git');
-    try {
-      const st = fsStat(callHost, gitEntry);
-      if (st.exists) {
-        if (st.is_dir) {
-          return [cur, gitEntry];
-        }
-        const raw = fsReadText(callHost, gitEntry);
-        if (raw) {
-          const firstLine = raw.split(/\r?\n/, 1)[0].trim();
-          if (firstLine.toLowerCase().startsWith('gitdir:')) {
-            const rawGd = firstLine.slice(7).trim();
-            if (rawGd) {
-              const gd = rawGd.startsWith('/') ? trimTrailingSlash(rawGd) : posixJoin(cur, rawGd);
-              const gdSt = fsStat(callHost, gd);
-              if (gdSt.exists && gdSt.is_dir) {
-                return [cur, gd];
-              }
-            }
-          }
-        }
-      }
-    } catch (_err) {
-      // Stop climbing if outside authorized scope.
-      break;
-    }
-    const parent = posixDirname(cur);
-    if (!parent || parent === cur) break;
-    cur = parent;
-  }
-  return ['', ''];
-}
-
-function ensureGitInfoExclude(callHost, gitDir, pattern) {
-  if (!gitDir || !pattern) return;
-  try {
-    const infoDir = posixJoin(gitDir, 'info');
-    const excludePath = posixJoin(infoDir, 'exclude');
-    fsMkdir(callHost, infoDir, true);
-    const existing = fsReadText(callHost, excludePath) || '';
-    const lines = existing.split(/\r?\n/).map((ln) => ln.trim());
-    if (!lines.includes(pattern)) {
-      const prefix = existing && !existing.endsWith('\n') ? `${existing}\n` : existing;
-      fsWriteText(callHost, excludePath, `${prefix}${pattern}\n`, { atomic: false });
-    }
-  } catch (_err) {
-    // Non-fatal if git info/exclude cannot be updated.
-  }
-}
-
-function stashCandidatesForRoot(callHost, rootDir, relPath, nowMsFn = () => Date.now(), dataDir = '') {
-  const cleanRoot = trimTrailingSlash(rootDir);
-  const nowMs = nowMsFn();
-  const baseName = (posixBasename(relPath).replace(/[^A-Za-z0-9._-]+/g, '_') || 'file').slice(0, 48);
-  const tag = `${String(nowMs).padStart(15, '0')}-${sha256Text(relPath, callHost).slice(0, 8)}-${baseName}`;
-  const recoveryDir = recoveryDirForRoot(callHost, cleanRoot, dataDir);
-  if (recoveryDir) {
-    return {
-      nowMs,
-      tag,
-      gitDir: '',
-      candidates: [[recoveryDir, false, '']],
-    };
-  }
-  const [wtRoot, gitDir] = findGitWorktreeAndDir(callHost, cleanRoot);
-  const candidates = [];
-  if (gitDir) {
-    candidates.push([posixJoin(gitDir, 'block-sync-replaced'), false, '']);
-    const wt = wtRoot || cleanRoot;
-    candidates.push([posixJoin(wt, '.block-sync-replaced'), true, '/.block-sync-replaced/']);
-    candidates.push([posixJoin(wt, '.block-sync-recovery'), true, '/.block-sync-recovery/']);
-  } else {
-    candidates.push([posixJoin(cleanRoot, '.block-sync-replaced'), false, '']);
-    candidates.push([posixJoin(cleanRoot, '.block-sync-recovery'), false, '']);
-  }
-  return { nowMs, tag, gitDir, candidates };
-}
-
 function stashEntryTimestampMs(entry, name) {
   const tsPart = String(name || '').split('-', 1)[0];
   if (/^\d+$/.test(tsPart)) {
@@ -1479,6 +1398,10 @@ function moveFileIntoRecovery(
           }
           throw new Error(`Recovery copy verification failed: ${copyCand}`);
         }
+        const sourceHash = hashSyncFile(srcPath, callHost, () => fsReadBytes(callHost, srcPath));
+        if (!sourceHash || sourceHash !== hashSyncFile(copyCand, callHost, () => fsReadBytes(callHost, copyCand))) {
+          throw new Error(`Recovery content verification failed: ${copyCand}`);
+        }
         try {
           fsDelete(callHost, srcPath, false, rootIdOpt);
         } catch (delSrcErr) {
@@ -1518,36 +1441,27 @@ function moveToRecoveryStash(
   dataDir = '',
   { expectedRoot = '', expectedRootIdentity = '' } = {}
 ) {
-  const { nowMs, tag, gitDir, candidates } = stashCandidatesForRoot(callHost, rootDir, relPath, nowMsFn, dataDir);
+  const stashDir = recoveryDirForRoot(callHost, rootDir, dataDir);
+  if (!stashDir) return '';
   const pluginDataDir = resolvePluginDataDir(callHost, dataDir);
-  for (const [stashDir, needsExclude, exclPattern] of candidates) {
-    try {
-      const cleanStash = trimTrailingSlash(normAbsPath(stashDir) || stashDir);
-      if (pluginDataDir && cleanStash.startsWith(`${pluginDataDir}/`)) {
-        if (!isVerifiedHierarchyUnder(callHost, pluginDataDir, cleanStash, { requireDir: true, allowMissing: true })) {
-          continue;
-        }
-      } else {
-        const st = fsStat(callHost, cleanStash, { lstat: true });
-        if (st.is_symlink || (st.exists && !st.is_dir)) continue;
-      }
-      fsMkdir(callHost, stashDir, true);
-      if (!isSafeStashDir(callHost, stashDir, pluginDataDir)) continue;
-      if (needsExclude && gitDir && exclPattern) {
-        ensureGitInfoExclude(callHost, gitDir, exclPattern);
-      }
-      const moved = moveFileIntoRecovery(callHost, srcPath, stashDir, tag, nowMs, {
-        dataDir: pluginDataDir,
-        expectedRoot,
-        expectedRootIdentity,
-      });
-      if (moved) return moved;
-    } catch (err) {
-      if (isNotebookRootMismatchError(err)) throw err;
-      // Try next candidate directory.
+  try {
+    if (pluginDataDir && stashDir.startsWith(`${pluginDataDir}/`)) {
+      if (!isVerifiedHierarchyUnder(callHost, pluginDataDir, stashDir, { requireDir: true, allowMissing: true })) return '';
+    } else {
+      const st = fsStat(callHost, stashDir, { lstat: true });
+      if (st.is_symlink || (st.exists && !st.is_dir)) return '';
     }
+    fsMkdir(callHost, stashDir, true);
+    const nowMs = nowMsFn();
+    const baseName = (posixBasename(relPath).replace(/[^A-Za-z0-9._-]+/g, '_') || 'file').slice(0, 48);
+    const tag = `${String(nowMs).padStart(15, '0')}-${sha256Text(relPath, callHost).slice(0, 8)}-${baseName}`;
+    return moveFileIntoRecovery(callHost, srcPath, stashDir, tag, nowMs, {
+      dataDir: pluginDataDir, expectedRoot, expectedRootIdentity,
+    });
+  } catch (err) {
+    if (isNotebookRootMismatchError(err)) throw err;
+    return '';
   }
-  return '';
 }
 
 function moveDirFilesToRecovery(rpc, srcDir, recoveryDir, nowMs, { dataDir = '' } = {}) {
@@ -1606,7 +1520,7 @@ function moveDirFilesToRecovery(rpc, srcDir, recoveryDir, nowMs, { dataDir = '' 
 export function migrateLegacyRecoveryDirs(
   callHost,
   rootDir,
-  { dataDir = '', nowMsFn = () => Date.now(), extraHashRoots = [] } = {}
+  { dataDir = '', nowMsFn = () => Date.now(), extraHashRoots = [], scanNested = false } = {}
 ) {
   try {
     const rpc = resolveCallHost(callHost);
@@ -1638,8 +1552,22 @@ export function migrateLegacyRecoveryDirs(
       }
     }
 
-    for (const legacyName of ['.block-sync-replaced', '.block-sync-recovery']) {
-      const legacyDir = posixJoin(cleanRoot, legacyName);
+    const names = ['.block-sync-replaced', '.block-sync-recovery'];
+    const legacyDirs = new Set(names.map((name) => posixJoin(cleanRoot, name)));
+    if (scanNested) {
+      try {
+        for (const entry of listEntriesSkippingDotDirs(rpc, cleanRoot)) {
+          if (!entry.is_dir || entry.is_symlink) continue;
+          const rel = entryRelPath(entry, cleanRoot);
+          const parts = rel.split('/');
+          if (!names.includes(parts.pop()) || parts.some((part) => !part || part.startsWith('.'))) continue;
+          legacyDirs.add(posixJoin(cleanRoot, rel));
+        }
+      } catch (_scanErr) {
+        // Root-level migration can still proceed if a subtree is unavailable.
+      }
+    }
+    for (const legacyDir of legacyDirs) {
       if (!isVerifiedHierarchyUnder(rpc, cleanRoot, legacyDir, { requireDir: true, allowMissing: false })) {
         continue;
       }
@@ -1949,6 +1877,9 @@ export function writeMirrorPayload(
       const curHash = hashAt(dest);
       if (curHash !== expectedHash && curHash !== contentHash) throw new Error(errMsg);
 
+      if (curHash === contentHash) return;
+      const recoveryError = tr(locale, `无法备份，已中止同步：${relPath}`, `Cannot back up file, sync aborted: ${relPath}`);
+      if (!recoveryDirForRoot(rpc, cleanMirror, dataDir)) throw new Error(recoveryError);
       fsAtomicSwap(rpc, tmpPath, dest, rootIdOpt);
       // The temporary path now owns the old contents. It must survive a failed verification or recovery.
       tmpAlive = false;
@@ -1964,51 +1895,22 @@ export function writeMirrorPayload(
         } catch (_rollbackErr) {
           if (isNotebookRootMismatchError(_rollbackErr)) throw _rollbackErr;
           const moved = moveToRecoveryStash(rpc, tmpPath, cleanMirror, relPath, nowMsFn, dataDir, rootIdOpt);
-          if (!moved) fsRename(rpc, tmpPath, `${tmpPath}.recovery`, { overwrite: false, ...rootIdOpt });
+          if (!moved) preserveExternalConflictCopy(rpc, tmpPath, dest, swappedHash, isText ? '.md' : '', rootIdOpt);
         }
         throw exc;
       }
 
       const stashed = moveToRecoveryStash(rpc, tmpPath, cleanMirror, relPath, nowMsFn, dataDir, rootIdOpt);
-      if (stashed) {
-        tmpAlive = false;
-      } else {
-        // Keep a dot-prefixed non-.tmp fallback so stale temp cleanup never removes it.
-        const pluginDataDir = resolvePluginDataDir(rpc, dataDir);
-        const recoveryDir = recoveryDirForRoot(rpc, cleanMirror, dataDir);
-        const keepName = `.block-sync-keep-${nowMsFn()}-${sha256Text(relPath, rpc).slice(0, 8)}`;
-        const recUnderDataDir = Boolean(pluginDataDir && recoveryDir && recoveryDir.startsWith(`${pluginDataDir}/`));
-        const recSafe = Boolean(
-          recoveryDir &&
-            (recUnderDataDir
-              ? isVerifiedHierarchyUnder(rpc, pluginDataDir, recoveryDir, { requireDir: true, allowMissing: true })
-              : (() => {
-                  const rst = fsStat(rpc, recoveryDir, { lstat: true });
-                  return !rst.is_symlink && (!rst.exists || rst.is_dir);
-                })())
-        );
-        if (recoveryDir && recSafe) {
-          try {
-            fsMkdir(rpc, recoveryDir, true);
-            const moved = moveFileIntoRecovery(rpc, tmpPath, recoveryDir, keepName, nowMsFn(), {
-              dataDir: pluginDataDir,
-              ...rootIdOpt,
-            });
-            if (moved) tmpAlive = false;
-          } catch (fbErr) {
-            if (isNotebookRootMismatchError(fbErr)) throw fbErr;
-            // Keep workspace clean; finally will clean up tmpPath if move failed.
-          }
+      if (!stashed) {
+        // Restore the original. Only discard our own bytes after verifying the swap.
+        fsAtomicSwap(rpc, tmpPath, dest, rootIdOpt);
+        const displacedHash = hashAt(tmpPath);
+        if (displacedHash && displacedHash === contentHash) {
+          tmpAlive = true;
         } else {
-          const fallback = posixJoin(parentDir || cleanMirror, keepName);
-          try {
-            fsRename(rpc, tmpPath, fallback, { overwrite: false, ...rootIdOpt });
-            tmpAlive = false;
-          } catch (fbErr) {
-            if (isNotebookRootMismatchError(fbErr)) throw fbErr;
-            // Will be cleaned up in finally if move failed.
-          }
+          preserveExternalConflictCopy(rpc, tmpPath, dest, displacedHash, isText ? '.md' : '', rootIdOpt);
         }
+        throw new Error(recoveryError);
       }
       return;
     }
