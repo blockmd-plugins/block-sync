@@ -1,4 +1,5 @@
-// 用 AI 把 release-notes.md 里的提交列表改写成正式的中英双语更新说明，原地覆盖。
+// 优先使用提交里的双语说明，仅把缺少说明的提交发给模型。
+import { execFileSync } from "node:child_process";
 // 唯一通道：Cloudflare CI 网关 → VPS Magpie group/low，用本 job 的 GitHub OIDC 令牌鉴权，不需要 Secret。
 // 换哪个模型、失败换下一个都由 VPS 上的路由组决定，这里不维护模型列表。与 Block 主仓 scripts/release/release-notes.mjs 一致。
 // 失败就退出 1，停止发版，不用拼凑文案。各插件仓库共用同一份。
@@ -46,13 +47,25 @@ const nameEn = manifest.name?.en || manifest.id;
 const summaryZh = manifest.summary?.zh || "";
 const summaryEn = manifest.summary?.en || "";
 
-const commits = readFileSync(path, "utf8")
-  .split("\n")
-  .map((line) => line.match(/^- (.+?) \(`[0-9a-f]{7,40}`\)\s*$/))
-  .filter(Boolean)
-  .map((m) => m[1].trim());
+const supplied = [];
+const missing = [];
+const format = ["%H", "%s", ...["Release-Type", "Release-Note", "Release-Note-En"]
+  .map(key => `%(trailers:key=${key},valueonly,separator=%x20)`)].join("%x00");
+for (const [, id] of readFileSync(path, "utf8").matchAll(/^- .+? \(`([0-9a-f]{7,40})`\)\s*$/gm)) {
+  const [sha, subject, type, zh, en] = execFileSync("git", ["show", "-s", "--format=" + format, id],
+    { encoding: "utf8" }).trimEnd().split("\0");
+  if (/^none$/i.test(zh) || /^none$/i.test(en)) continue;
+  const section = ["new", "improvement", "fix", "other"].indexOf(type.toLowerCase());
+  if (section >= 0 && zh && en && !/[\r\n]/.test(zh + en)) {
+    try {
+      supplied.push(validate(`## English\n### ${EN_SECTIONS[section]}\n- ${en}\n\n---\n\n## 中文\n### ${ZH_SECTIONS[section]}\n- ${zh}`, 1));
+      continue;
+    } catch { /* 旧格式交给补写流程 */ }
+  }
+  if (!/^(?:ci|docs|chore|test)(?:\([^)]*\))?:\s/i.test(subject)) missing.push({ sha, subject });
+}
 
-if (!commits.length) {
+if (!supplied.length && !missing.length) {
   writeFileSync(path, "## English\n\n### Other\n\n- This is a maintenance release with no user-facing changes.\n\n---\n\n## 中文\n\n### 其他\n\n- 本次为维护版本，没有面向用户的变化。\n");
   console.log("没有可写的提交，写入固定的维护版本说明。");
   process.exit(0);
@@ -106,7 +119,7 @@ function normalizeItem(raw, isZh) {
   return item;
 }
 
-function validate(raw) {
+function validate(raw, count) {
   const text = String(raw || "").replace(/^```[a-z]*\n?|\n?```\s*$/g, "").trim();
   const parts = text.split(/^---\s*$/m);
   if (parts.length !== 2) throw new Error("没有用 --- 分成英文和中文两段");
@@ -149,13 +162,13 @@ function validate(raw) {
     }
     total += s.items.length;
   });
-  const minItems = commits.length <= 1 ? commits.length : Math.max(1, Math.ceil(commits.length * 0.5));
-  if (total < minItems) throw new Error(`条目数过少 ${total}/${commits.length}`);
+  const minItems = Math.ceil(count / 2);
+  if (total < minItems) throw new Error(`条目数过少 ${total}/${count}`);
   const render = (title, secs) => [`## ${title}`, ...secs.flatMap((s) => ["", `### ${s.name}`, "", ...s.items.map((it) => `- ${it}`)])].join("\n");
   return `${render("English", enSec)}\n\n---\n\n${render("中文", zhSec)}\n`;
 }
 
-async function generate() {
+async function generate(commits) {
   const asked = `These are the only commits in this release of the ${nameEn} plugin (${commits.length}):\n\n${commits.map((c) => `- ${c}`).join("\n")}`;
   let lastRaw = "";
   let lastError = "没有生成结果";
@@ -183,7 +196,7 @@ async function generate() {
       const content = data?.choices?.[0]?.message?.content;
       raw = typeof content === "string" ? content : Array.isArray(content) ? content.map((p) => p?.text || "").join("") : "";
       if (!raw.trim()) throw new Error("返回内容为空");
-      return { markdown: validate(raw), used: data?.model || MODEL };
+      return { markdown: validate(raw, commits.length), used: data?.model || MODEL };
     } catch (err) {
       lastError = err?.name === "TimeoutError" ? "请求超时" : String(err?.message || err).slice(0, 160);
       if (err?.fatal) break;
@@ -194,11 +207,34 @@ async function generate() {
   throw new Error(lastError);
 }
 
-try {
-  const { markdown, used } = await generate();
-  writeFileSync(path, markdown);
-  console.log(`更新说明由 AI 模型 ${used} 生成（${commits.length} 条提交）。`);
-} catch (err) {
-  console.log(`::error title=release-notes::AI 没有生成更新说明（${MODEL}：${err.message}）。本次停止发版，不会用拼凑文案。`);
-  process.exit(1);
+function merge(notes) {
+  const halves = notes.map(text => text.trim().split(/^---\s*$/m));
+  return validate([0, 1].map(i => halves.map(pair => pair[i].trim()).join("\n")).join("\n\n---\n\n"), 1);
 }
+
+// AI 可以合并相关提交，因此只复用 SHA 逐个相同的完整前缀。
+const cache = process.env.PLUGIN_NOTES_CACHE;
+const generated = [];
+let reused = 0;
+if (cache && missing.length) {
+  try {
+    const { shas, markdown } = JSON.parse(readFileSync(cache, "utf8"));
+    if (Array.isArray(shas) && shas.length && shas.every((sha, i) => sha === missing[i]?.sha)) {
+      generated.push(validate(markdown, shas.length));
+      reused = shas.length;
+    }
+  } catch { /* 首次生成或缓存已失效 */ }
+}
+const pending = missing.slice(reused);
+if (pending.length) {
+  const { markdown, used } = await generate(pending.map(c => c.subject));
+  generated.push(markdown);
+  console.log(`补写模型 ${used}`);
+  if (cache) {
+    try {
+      writeFileSync(cache, JSON.stringify({ shas: missing.map(c => c.sha), markdown: merge(generated) }));
+    } catch { console.warn("无法保存更新说明缓存"); }
+  }
+}
+writeFileSync(path, merge([...supplied, ...generated]));
+console.log(`提交说明 ${supplied.length}，缓存 ${reused}，补写 ${pending.length}`);
